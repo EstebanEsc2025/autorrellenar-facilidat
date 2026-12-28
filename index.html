@@ -22,8 +22,8 @@
 <body>
 <main>
   <h1>Autorrellenar reporte FACILIDAT</h1>
-  <p class="sub">1. Descargue la planilla del aliado.<br>2. Arrástrela aquí (o haga clic para buscarla).<br>3. Se descarga la plantilla ya llena.</p>
-  <label id="zona">📂 Arrastre aquí la planilla del aliado<br><small>o haga clic para buscarla</small>
+  <p class="sub">1. Tenga lista la planilla del aliado o un Excel con las mismas columnas.<br>2. Arrástrelo aquí (o haga clic para buscarlo).<br>3. Se descarga la plantilla ya llena.</p>
+  <label id="zona">📂 Arrastre aquí la planilla o el Excel<br><small>o haga clic para buscarlo (.xls, .xlsx, .xlsm)</small>
     <input type="file" id="archivo" accept=".xls,.xlsx,.xlsm">
   </label>
   <div id="estado" role="status" aria-live="polite"></div>
@@ -65,9 +65,34 @@ function rutasHojas(files) {
   });
 }
 
+// Devuelve una función (valor, estilo) que deja los números como los muestra Excel cuando importa:
+// fechas reales -> AAAAMMDD (el formato que pide la plantilla) y formatos de ceros ("000") -> texto con ceros.
+function lectorNumeros(files) {
+  const est = xml(files, 'xl/styles.xml'), wb = xml(files, 'xl/workbook.xml');
+  const base1904 = wb && tags(wb, 'workbookPr').some(p => /^(1|true)$/.test(p.getAttribute('date1904') || ''));
+  const propios = new Map(est ? tags(est, 'numFmt').map(f => [f.getAttribute('numFmtId'), f.getAttribute('formatCode')]) : []);
+  const xfs = est && tags(est, 'cellXfs')[0];
+  const formatos = (xfs ? tags(xfs, 'xf') : []).map(x => {
+    const id = x.getAttribute('numFmtId');
+    if (['14', '15', '16', '17', '22'].includes(id)) return 'fecha';
+    const f = (propios.get(id) || '').split(';')[0].replace(/"[^"]*"|\\.|\[[^\]]*\]/g, '');
+    return /[yd]/i.test(f) ? 'fecha' : /^0{2,}$/.test(f) ? f.length : null;
+  });
+  return (v, estilo) => {
+    const f = formatos[+estilo || 0], n = Number(v);
+    // Fuera de este rango no es una fecha de Excel (p. ej. ya viene como 20261002): se deja igual.
+    if (f === 'fecha' && n >= 61 && n < 2958466) {
+      const dia = Math.floor(n) + (base1904 ? 1462 : 0);
+      return { t: 'n', v: new Date(Date.UTC(1899, 11, 30 + dia)).toISOString().slice(0, 10).replace(/-/g, '') };
+    }
+    if (typeof f === 'number' && /^\d+$/.test(v)) return { t: 's', v: v.padStart(f, '0') };
+    return { t: 'n', v };
+  };
+}
+
 // Devuelve [{r, celdas: Map(columna -> {t:'s'|'n', v:string})}]
 function leerHoja(files, ruta, compartidos) {
-  const filas = [];
+  const filas = [], numero = lectorNumeros(files);
   for (const row of tags(xml(files, ruta), 'row')) {
     const celdas = new Map();
     let col = 0;
@@ -80,7 +105,7 @@ function leerHoja(files, ruta, compartidos) {
       else if (!vEl) v = null;
       else if (t === 's') v = { t: 's', v: compartidos[+vEl.textContent] ?? '' };
       else if (t === 'str' || t === 'e') v = { t: 's', v: vEl.textContent };
-      else v = { t: 'n', v: vEl.textContent };
+      else v = numero(vEl.textContent, c.getAttribute('s'));
       if (v && v.v.trim() !== '') celdas.set(col, v);
     }
     filas.push({ r: +row.getAttribute('r'), celdas });
@@ -89,9 +114,11 @@ function leerHoja(files, ruta, compartidos) {
 }
 
 function procesar(bytesMacro, bytesPlantilla) {
+  // Firma del formato .xls antiguo; Excel también la usa en los archivos con contraseña.
+  if (bytesMacro[0] === 0xD0 && bytesMacro[1] === 0xCF) throw new Error('Este Excel es de un formato antiguo o tiene contraseña. Ábralo en Excel, use "Guardar como" → "Libro de Excel (.xlsx)" sin contraseña y súbalo de nuevo.');
   let src;
   try { src = fflate.unzipSync(bytesMacro); }
-  catch { throw new Error('No se pudo abrir el archivo. Asegúrese de subir la planilla que descargó del aliado.'); }
+  catch { throw new Error('No se pudo abrir el archivo. Suba un archivo de Excel (.xls, .xlsx o .xlsm).'); }
   const tpl = fflate.unzipSync(bytesPlantilla);
 
   // 1. Buscar en la macro la hoja y la fila de encabezados.
@@ -102,7 +129,7 @@ function procesar(bytesMacro, bytesPlantilla) {
     enc = filas.find(f => [...f.celdas.values()].some(c => norm(c.v) === ENCABEZADO_CLAVE));
     if (enc) break;
   }
-  if (!enc) throw new Error('Este archivo no parece la planilla del aliado: no encontré la columna "NUMERO DE IDENTIFICACION".');
+  if (!enc) throw new Error('No puedo leer este Excel: no encontré la columna "NUMERO DE IDENTIFICACION".');
 
   // 2. Emparejar columnas por nombre de encabezado.
   const rutaTpl = rutasHojas(tpl)[0];
